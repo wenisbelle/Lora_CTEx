@@ -1,37 +1,153 @@
-# E32 LoRa Ping-Pong: Pico ↔ Raspberry Pi 3
+# LoRa servo release: Raspberry Pi 3 → Raspberry Pi Pico
 
-A Raspberry Pi Pico and a Raspberry Pi 3 talk to each other through two E32 LoRa modules.
-Both modules run in transparent mode (mode 0) at 9600 8N1. Node A sends a 4-byte number,
-and Node B answers with the same number + 1000.
+A Raspberry Pi 3 sends **release** commands over LoRa to a Raspberry Pi Pico, which turns an
+MG995 servo. Each side has an E32 LoRa module in transparent mode (mode 0) at 9600 8N1.
 
-| File                              | Runs on | What it does                                                    |
-|-----------------------------------|---------|-----------------------------------------------------------------|
-| `node_a.c`                        | Pico    | **Node A**: sends a number every 2 s and waits for the reply.   |
-| `node_b.c`                        | Pico    | **Node B** on a second Pico: adds 1000 and sends it back.       |
-| `Transmitter/node_b_pi3.cpp`      | Pi 3    | **Node B** on the Pi: same as `node_b.c`.                        |
-| `test_pico.c`                     | Pico    | Diagnostic: wiring, module settings, radio test. [Details](#diagnostics-test_pico-and-test_pi3) |
-| `Transmitter/test_pi3.cpp`        | Pi 3    | The same diagnostic for the Pi, plus the Pi's serial port setup. |
-| `Transmitter/test_connection.cpp` | Pi 3    | Quick check: reads the Pi module's settings once.               |
+```
+ Raspberry Pi 3                                           Raspberry Pi Pico
+ transmitter_pi3 ── UART ── E32 )))  LoRa  ((( E32 ── UART ── lora_receiver ── PWM ──> MG995
+ (dashboard: keys L / R,                                     (receiver_pico.c)
+  link state, servo position)
+```
 
-`notes.md` has the debugging notes on why the two sides might not talk.
+- **Release left** (`L`): the servo turns **45° clockwise**.
+- **Release right** (`R`): the servo turns **45° counter-clockwise**.
+- **Heartbeat**: every 2 s the Pi sends a ping. The Pico answers with the servo position,
+  so the Pi's screen always shows whether the receiver is reachable (**LINK OK / UNSTABLE /
+  LOST**), the round-trip time, and where the servo is.
+
+Each command is a single byte. The Pico answers every command with 2 bytes.
+
+| File | Runs on | What it does |
+|------|---------|--------------|
+| `receiver_pico.c`, `receiver_logic.c/.h` | Pico | **Receiver** firmware (`lora_receiver.uf2`): E32 + servo. |
+| `Transmitter/transmitter_pi3.cpp`, `link_master.cpp/.hpp` | Pi 3 | **Transmitter**: dashboard, commands, heartbeat. |
+| `common/release_protocol.h` | both | The protocol bytes. Both programs include it, so they always agree. |
+| `common/e32_settings.h` | both | Decodes the E32 settings for the startup self-check. |
+| `tests/` | PC | Unit tests, receiver simulator and end-to-end test. No hardware needed. |
+| `test_pico.c`, `Transmitter/test_pi3.cpp` | Pico, Pi 3 | Diagnostics: wiring, module settings, radio link. [Details](#diagnostics-test_pico-and-test_pi3) |
+| `test_2_pico.c`, `test_pin_in_pico.c` | Pico | Hold mode 3 / toggle M0-M1, for checking wires with a multimeter. |
+| `Transmitter/test_connection.cpp` | Pi 3 | Quick check: reads the Pi module's settings once. |
+
+`notes.md` has the debugging notes from the first bring-up (why the two sides might not
+talk). The earlier ping-pong programs (`node_a.c`, `node_b.c`, `node_b_pi3.cpp`) were
+replaced by this system; they're still in the git history.
 
 ---
 
-## Raspberry Pi Pico
+## Protocol
+
+Defined in `common/release_protocol.h`.
+
+The Pi is the master. It sends one request, then waits for the answer or a timeout before it
+sends the next one. The Pico only talks when asked, so the two radios never transmit at the
+same time.
+
+**Pi → Pico, 1 byte** (sent alone, so it is one LoRa packet):
+
+| Byte | Command | Pico does |
+|------|---------|-----------|
+| `A5` | PING (heartbeat) | nothing, just answers |
+| `D1` | RELEASE LEFT | turns 45° clockwise |
+| `DE` | RELEASE RIGHT | turns 45° counter-clockwise |
+
+**Pico → Pi, 2 bytes: `[code, position]`**
+
+| Code | Meaning |
+|------|---------|
+| `E0` | answer to PING |
+| `E1` / `E2` | RELEASE LEFT / RIGHT done, servo moved |
+| `E5` / `E6` | RELEASE LEFT / RIGHT received, but the servo was already at the end of its travel |
+
+**Position** is the servo angle in degrees, measured **clockwise**, from 0 to 180. 90 is the
+center, where the servo starts at power-up. Example: `E1 87` = "left done, servo at 135°",
+which is 45° clockwise of center.
+
+The steps are relative and stop at the ends: from the center, two lefts reach 180° and a third
+one answers `E5` without moving. From there, four rights go 135 → 90 → 45 → 0.
+
+**Safety rules built into the protocol:**
+
+- The command bytes are ≥ `0x80`, so they are never ASCII text. If a Linux console sends boot
+  messages through an E32 by mistake (see `notes.md`), that text can't trigger a release. The
+  command bytes also avoid the E32 configuration bytes (`C0`–`CF`).
+- The three command bytes differ from each other in at least 4 bits. One corrupted bit can't
+  turn a ping into a release.
+- The Pico only accepts a packet that is **exactly one** known command byte. Longer packets
+  are ignored, such as the diagnostics' `01 00 00 00` or `C1 C1 C1`.
+- A release command is **never repeated automatically**. If its answer is lost, a repeat would
+  turn the servo another 45°. The Pi says "NO ANSWER" instead, and the next heartbeat shows
+  the real position.
+
+---
+
+## Raspberry Pi Pico: the receiver
 
 ### Wiring
 
-| E32 pin | Pico pin        |
-|---------|-----------------|
-| RXD     | GP0 (UART0 TX)  |
-| TXD     | GP1 (UART0 RX)  |
-| M0      | GP2             |
-| M1      | GP3             |
-| AUX     | GP4             |
-| VCC     | VSYS (preferred) or 3V3 |
-| GND     | GND             |
+**E32**
 
-When the module transmits it draws a burst of current, so 3V3 is marginal. See `notes.md`.
+| E32 pin | Pico pin |
+|---------|----------|
+| RXD | GP0 / UART0 TX (pin 1) |
+| TXD | GP1 / UART0 RX (pin 2) |
+| M0  | GP2 (pin 4) |
+| M1  | GP3 (pin 5) |
+| AUX | **GP8** (pin 11) |
+| VCC | VSYS (pin 39), preferred, or 3V3 (pin 36) |
+| GND | GND (e.g. pin 38) |
+
+AUX is on GP8, like in `test_pico`, `test_2_pico` and `test_pin_in_pico`. (The old
+`node_a.c` used GP4.) To use another pin, change `PIN_AUX` at the top of `receiver_pico.c`.
+
+**MG995 servo**
+
+| Servo wire | Connect to |
+|------------|------------|
+| Orange (signal) | GP15 (pin 20) |
+| Red (+)         | external 5–6 V supply, **not** the Pico |
+| Brown (−)       | external supply GND **and** Pico GND |
+
+- The MG995 can draw well over 1 A when it starts moving or stalls. That is far too much for
+  the Pico's VSYS/3V3 and can brown out both the Pico and the E32. Use a separate 5–6 V
+  supply that can give at least 2 A.
+- **The grounds must be shared** (supply GND ↔ Pico GND). Without that, the servo ignores
+  the signal or jitters.
+- A 470–1000 µF capacitor across the servo supply, close to the servo, absorbs the current
+  spikes.
+- The Pico's 3.3 V signal drives the MG995 fine in most cases. If the servo jitters, use a
+  3.3 → 5 V level shifter on the signal line.
+- This is for the standard MG995, which goes to a position (about 180° of travel). The
+  "360°" continuous-rotation version can't hold a position, so it won't work with this
+  firmware.
+
+### Servo settings
+
+All settings are in `receiver_logic.h`.
+
+| Setting | Default | Meaning |
+|---------|---------|---------|
+| `SERVO_STEP_DEG` | 45 | How far one release command turns the servo |
+| `SERVO_START_DEG` | 90 | Position at power-up (center) |
+| `SERVO_MIN_DEG` / `SERVO_MAX_DEG` | 0 / 180 | The servo never turns past these |
+| `SERVO_PULSE_MIN_US` / `SERVO_PULSE_MAX_US` | 500 / 2500 | Pulse widths for 0° and 180° (50 Hz PWM) |
+| `SERVO_CW_IS_LONGER_PULSE` | 0 | Which pulse direction is clockwise |
+
+**Check the direction once.** Look at the servo horn from the front and press `L`. The horn
+must turn **clockwise**. The default assumes that a longer pulse turns counter-clockwise,
+which is common, but it varies between servos. If yours turns the other way, uncomment this
+line in `CMakeLists.txt` and rebuild:
+
+```cmake
+# target_compile_definitions(lora_receiver PRIVATE SERVO_CW_IS_LONGER_PULSE=1)
+```
+
+MG995 servos vary between units:
+
+- If 45° commands turn clearly less or more than 45°, adjust `SERVO_PULSE_MIN_US` and
+  `SERVO_PULSE_MAX_US`.
+- If the servo buzzes when it reaches 0° or 180°, it is pushing against its end stop.
+  Narrow the pulse range or the travel limits.
 
 ### Build
 
@@ -58,8 +174,9 @@ cmake ..
 make
 ```
 
-You should now have `lora_node_a.uf2`, `lora_node_b.uf2` and `test_pico.uf2` inside `build/`.
-The first build also downloads and builds `picotool`, so it needs internet.
+You should now have `lora_receiver.uf2` inside `build/`, plus the diagnostics `test_pico.uf2`,
+`test_2_pico.uf2` and `test_pin_in_pico.uf2`. The first build also downloads and builds
+`picotool`, so it needs internet.
 
 ### Flash
 
@@ -67,58 +184,62 @@ The first build also downloads and builds `picotool`, so it needs internet.
 2. A drive called `RPI-RP2` appears.
 3. Copy the `.uf2` file onto it:
    ```bash
-   cp lora_node_a.uf2 /media/$USER/RPI-RP2/     # Node A
-   cp test_pico.uf2   /media/$USER/RPI-RP2/     # or the diagnostic
+   cp lora_receiver.uf2 /media/$USER/RPI-RP2/
    ```
 4. The Pico reboots and runs the firmware.
 
-### See the debug output
+### What the receiver does
 
-Debug `printf` goes over USB, so the Pico shows up as a serial port,
-usually `/dev/ttyACM0` (a second Pico will be `/dev/ttyACM1`).
+At power-up:
+
+1. The servo goes to the center (90°) right away.
+2. The Pico checks its E32: it switches to mode 3 for a moment and reads the settings. This
+   proves the Pico ↔ E32 wiring.
+3. It goes back to mode 0 and listens.
+
+The firmware doesn't wait for a USB terminal, so it starts immediately on any power supply.
+
+**The on-board LED:**
+
+- **On** during the startup check.
+- **Fast blinking for 2 s** after the check: the E32 didn't answer. The firmware listens
+  anyway; run `test_pico` to find out why.
+- **A short flash for every command received.** A steady flash every ~2 s means the Pi's
+  heartbeat is getting through.
+
+### USB log
+
+The log goes over USB serial, usually `/dev/ttyACM0`:
 
 ```bash
-ls /dev/ttyACM*
+screen /dev/ttyACM0 115200       # exit: Ctrl+A, then K, then Y
+minicom -D /dev/ttyACM0 -b 115200   # exit: Ctrl+A, then X
 ```
 
-**screen**
-```bash
-screen /dev/ttyACM0 115200
+The baud rate doesn't matter for USB serial. If you get *Permission denied*, run
+`sudo usermod -aG dialout $USER` and log out and back in.
+
+The startup report is usually printed before the terminal is open, so press **`s`** to print
+the status again. Press **`v`** to also log every heartbeat.
+
 ```
-Exit with `Ctrl+A` then `K`, then `Y`.
-
-**minicom**
-```bash
-minicom -D /dev/ttyACM0 -b 115200
-```
-Exit with `Ctrl+A` then `X`.
-
-The baud rate doesn't matter for USB serial; any value works.
-
-If you get *Permission denied*, add yourself to the `dialout` group and log out/in:
-```bash
-sudo usermod -aG dialout $USER
-```
-
-`node_a` and `node_b` wait 5 s at startup so you have time to open the terminal. If you open
-it too late you miss the first lines; unplug and replug the Pico to see them again.
-`test_pico` waits until a terminal is open (up to 15 s), so it doesn't lose its report.
-
-Expected output on Node A:
-```
---- Node A (Initiator) Initializing ---
-E32 Ready. Starting Ping-Pong loop...
-
-[Node A] Sending number: 1
-[Node A] Received return message from Node B: 1001
+---------- Receiver status ----------
+  E32 (checked at boot): OK, addr 0x0000, ch 0x17, air 2.4k, UART 9600 8N1, FEC on, transparent
+  Servo     : GP15, 90 deg (center, pulse 1500 us)
+  Step      : 45 deg, travel 0..180 deg
+  Heartbeats: 152 received, last command 0.8 s ago
+  Moves     : 0   Ignored packets: 0
+  Keys: s = status, v = log heartbeats (off)
+-------------------------------------
+[   41.3 s] RX D1 RELEASE LEFT -> moved 90 -> 135 deg (45 deg CW of center, pulse 1000 us), reply E1 87
 ```
 
 ---
 
-## Raspberry Pi 3
+## Raspberry Pi 3: the transmitter
 
-The programs in `Transmitter/` run on the Pi itself. They use `/dev/serial0` for the E32's
-UART and the Linux GPIO character device (`/dev/gpiochip0`) for M0, M1 and AUX.
+`transmitter_pi3` runs on the Pi itself. It uses `/dev/serial0` for the E32's UART and the
+Linux GPIO character device (`/dev/gpiochip0`) for M0, M1 and AUX.
 
 Requirements: Raspberry Pi OS Bullseye or newer (Linux 5.10+ for the GPIO v2 API).
 
@@ -142,8 +263,8 @@ The Pi and the E32 must share a ground.
 
 By default the Pi 3 is not ready for this:
 
-- `/dev/serial0` is the *mini UART*, whose baud rate follows the CPU clock, because
-  Bluetooth uses the main UART.
+- `/dev/serial0` is the *mini UART*, because Bluetooth uses the main UART. The mini UART's
+  baud rate follows the CPU clock.
 - A Linux login console often runs on `/dev/serial0`. It reads the bytes coming from the E32
   and sends boot messages to it, which the E32 then transmits over the air.
 
@@ -185,8 +306,9 @@ By default the Pi 3 is not ready for this:
 
 ### Build
 
-The `Transmitter/` folder is a separate CMake project for the Pi; it doesn't need the Pico
-SDK. Clone the repository on the Pi (or copy just `Transmitter/`) and build there:
+`Transmitter/` is a separate CMake project for the Pi; it doesn't need the Pico SDK. It
+includes `../common/`, so clone the whole repository on the Pi. If you only copy files,
+copy both `Transmitter/` and `common/`.
 
 ```bash
 sudo apt install cmake g++
@@ -196,38 +318,153 @@ cmake ..
 make
 ```
 
-This gives you three programs in `Transmitter/build/`: `node_b_pi3`, `test_pi3` and
-`test_connection`.
+This gives you `transmitter_pi3`, the diagnostics `test_pi3` and `test_connection`, and the
+unit test `test_link_master` (run it with `ctest`).
 
 ### Run
 
 ```bash
-./node_b_pi3
+./transmitter_pi3
 ```
 
-With Node A running on the Pico you should see:
 ```
---- Pi 3 C++ Node B Ready on /dev/serial0 ---
+LoRa release transmitter   port /dev/serial0   14:02:31
+------------------------------------------------------------------------------
+ Local E32   OK  addr 0x0000, ch 0x17, air 2.4k, UART 9600 8N1, FEC on, transparent
+ Receiver    * LINK OK   last answer 0.4 s ago, RTT 560 ms
+ Heartbeat   every 2.0 s, timeout 1.5 s, 152/153 answered (99%), 0 missed in a row
+ Servo       135 deg (45 deg CW of center)
+ Command     ready
 
-[Pi 3 Node B] Received from Pico: 1
-[Pi 3 Node B] Sending return message: 1001
+ [L] release LEFT (45 deg CW)   [R] release RIGHT (45 deg CCW)   [Q] quit
+
+ Log
+ 14:02:20  LINK OK: the receiver answers
+ 14:02:27  Sent release LEFT (0xD1)
+ 14:02:28  release LEFT DONE: servo at 135 deg (45 deg CW of center), RTT 560 ms
 ```
 
-Only one program can hold the GPIO pins at a time. Stop `node_b_pi3` (`Ctrl+C`) before
-running `test_pi3` or `test_connection`; otherwise they report *Device or resource busy*.
+**Keys:** `L` release left, `R` release right, `Q` (or Ctrl+C) quit. While a command waits for
+its answer, another key press is refused with "Busy". When you quit, the last log lines stay
+on the screen.
+
+**Local E32** is checked once at startup. The program reads the Pi's own module settings in
+mode 3. If this line says FAIL, the problem is on the Pi side; run `test_pi3`.
+
+**Receiver**, from the heartbeat:
+
+| State | Meaning |
+|-------|---------|
+| `WAITING` | No answer yet since the program started. |
+| `LINK OK` | The last request was answered. |
+| `LINK UNSTABLE` | 1 or 2 requests in a row went unanswered. The link is weak or there was interference. |
+| `LINK LOST` | 3 requests in a row went unanswered (`--lost-after`). With the defaults this happens 6–8 s after the receiver goes silent. The servo line then shows the *last known* position. |
+
+The state goes back to `LINK OK` with the first answer.
+
+**Command messages:**
+
+| Message | Meaning |
+|---------|---------|
+| `release LEFT DONE: servo at …` | The Pico moved the servo and confirmed. |
+| `… received, but the servo is already at the end of its travel` | Confirmed, but not moved (already at 0° or 180°). |
+| `… NO ANSWER after 1500 ms …` | No confirmation. The command may or may not have run, and it is **not** repeated. Look at the servo position on the next heartbeat before pressing again. |
+| `Late answer: release LEFT DID run …` | The confirmation arrived after the timeout. If this happens often, raise `--timeout`. |
+| `Warning: link LOST, sending anyway.` | You pressed a key while the link is lost. The command is still sent. |
+
+**Options:**
+
+```
+  -p, --port DEVICE   serial port wired to the E32 (default /dev/serial0)
+  -P, --period MS     heartbeat period (default 2000)
+  -t, --timeout MS    how long to wait for an answer (default 1500)
+  -n, --lost-after N  unanswered requests in a row before LINK LOST (default 3)
+      --no-gpio       don't touch M0/M1/AUX (M0/M1 wired to GND, or the PC simulator)
+      --plain         one log line per event instead of the dashboard
+  -v, --verbose       also log every heartbeat
+```
+
+A round trip takes about 0.5–0.6 s at the factory air rate of 2.4k. If you lower the air rate,
+raise `--timeout` and `--period` to match.
+
+**Plain mode** is for logs and scripts. It is used automatically when stdin or stdout isn't
+a terminal. It prints one line per event and reads one command per line: `l`/`left`,
+`r`/`right`, `s`/`status`, `q`/`quit`.
+
+```bash
+./transmitter_pi3 --plain -v | tee release.log
+```
+
+Only one program can hold the GPIO pins at a time. Stop `transmitter_pi3` before you run
+`test_pi3` or `test_connection`. Otherwise they report *Device or resource busy*.
+
+**Safety off the Pi:** on a machine that isn't a Raspberry Pi, `transmitter_pi3` refuses to
+touch GPIO pins unless you pass `--no-gpio`.
+
+---
+
+## Testing without hardware
+
+`tests/` builds everything for the PC and tests both sides:
+
+```bash
+cmake -S tests -B build-tests
+cmake --build build-tests
+ctest --test-dir build-tests --output-on-failure
+```
+
+| Test | What it covers |
+|------|----------------|
+| `receiver_logic`, `receiver_logic_alt` | The Pico's `receiver_logic.c`, built for the PC with the default settings and again with `SERVO_CW_IS_LONGER_PULSE=1` and a 60° step. Covers each command, the travel limits, LIMIT answers, pulse widths, and that every byte or packet other than a valid command is ignored. |
+| `link_master` | The transmitter's logic: heartbeat timing, matching answers to requests, timeouts, OK → UNSTABLE → LOST → OK, refusing a second command, never repeating a command, late answers, junk on the line. Also checks the protocol rules (no ASCII, ≥ 4 bits apart). |
+| `end_to_end` | `transmitter_pi3` (the real program, `--no-gpio`) talking to `sim_receiver` through a pseudo-terminal. See below. |
+
+`sim_receiver` simulates the Pico, both E32 modules and the radio delay. It runs the same
+`receiver_logic.c` as the firmware. The end-to-end test drives both programs through these
+scenarios:
+
+- Left and right down to both ends of travel.
+- A second command while the first is still pending.
+- Junk bytes on the radio.
+- A lost confirmation: the command must run exactly once.
+- The receiver going out of range (UNSTABLE → LOST), and a command sent while LOST.
+- The receiver coming back.
+- A link slower than the timeout (late answers).
+- A receiver reboot.
+- The full-screen dashboard on a real terminal.
+
+To try the dashboard on a PC without any hardware:
+
+```bash
+./build-tests/sim_receiver            # prints e.g. "PTY /dev/pts/3"; type mute / unmute / reboot here
+./build-tests/transmitter/transmitter_pi3 --no-gpio --port /dev/pts/3    # in a second terminal
+```
+
+These tests can't check the radio, the wiring or the servo itself. For the hardware, use the
+diagnostics below and the bring-up order that follows.
+
+### Bring-up order on the hardware
+
+1. Run `test_pico` on the Pico and `test_pi3` on the Pi at the same time. Both summaries
+   must be all OK, and step [4] must show the `+1000` replies.
+2. Flash `lora_receiver.uf2`. Open the USB log and press `s`: the E32 line must say OK.
+3. Run `./transmitter_pi3` on the Pi. You should see `LINK OK` within a few seconds, and the
+   Pico's LED should flash every 2 s.
+4. With the servo horn free to move, press `L`. Check that it turns clockwise; if not, see
+   [Servo settings](#servo-settings). Then press `R` to bring it back to the center.
 
 ---
 
 ## Diagnostics: `test_pico` and `test_pi3`
 
-`node_a` and `node_b_pi3` can't tell you *why* nothing arrives. Both use a pull-up on AUX
-and wait for it to go high, so they look healthy even with **no E32 connected at all**.
-The two diagnostics check each part of the chain, one step at a time:
+`lora_receiver` and `transmitter_pi3` can only tell you that the receiver doesn't answer, not
+*why*. The two diagnostics check each part of the chain, one step at a time:
 
 - `test_pico` runs on the Pico.
 - `test_pi3` is its Pi version.
 
-Both use the same step numbers, so you can compare the two outputs side by side.
+Both use the same step numbers, so you can compare the two outputs side by side. They use the
+same wiring as the receiver and the transmitter.
 
 ### What `test_pico` does
 
@@ -236,11 +473,11 @@ open, then runs:
 
 | Step | What it does | What a failure means |
 |------|--------------|----------------------|
-| **[1] AUX on GP4** | Switches GP4 to a **pull-down** and checks that AUX still reads high. With a pull-down, AUX only reads high if the module really drives it. | GP4 isn't connected to AUX, the module has no power, or AUX is set to open-drain. The test switches to a pull-up and carries on. |
-| **[2] Mode 3** (M0=1, M1=1) | Sends `C1 C1 C1` and reads the 6-byte settings answer. It decodes address, UART, air rate, channel, transmission mode, IO drive, FEC and TX power, then sends `C3 C3 C3` to read the model (frequency band). | No answer: the Pico isn't talking to its E32 (TX/RX swapped, M0/M1, VCC/GND). It also flags settings that break the ping-pong: a UART other than 9600 8N1, or *fixed transmission* mode, which swallows the first 3 bytes of every message. |
+| **[1] AUX on GP8** | Switches GP8 to a **pull-down** and checks that AUX still reads high. With a pull-down, AUX only reads high if the module really drives it. | GP8 isn't connected to AUX, the module has no power, or AUX is set to open-drain. The test switches to a pull-up and carries on. |
+| **[2] Mode 3** (M0=1, M1=1) | Sends `C1 C1 C1` and reads the 6-byte settings answer. It decodes address, UART, air rate, channel, transmission mode, IO drive, FEC and TX power, then sends `C3 C3 C3` to read the model (frequency band). | No answer: the Pico isn't talking to its E32 (TX/RX swapped, M0/M1, VCC/GND). It also flags settings that break the link: a UART other than 9600 8N1, or *fixed transmission* mode, which swallows the first 3 bytes of every message (a 1-byte command would never arrive). |
 | **[3] Mode 0** (M0=0, M1=0) | Sends `C1 C1 C1` again. In mode 0 the module transmits those bytes over the air instead of answering, so it **must stay silent**. | It still answers with the settings: the module is stuck in mode 3, so M0/M1 aren't reaching it (the E32 pulls them high when they're unconnected). |
 | **Summary** | One OK/FAIL line each for AUX, Pico ↔ E32, settings and M0/M1. | |
-| **[4] Radio test** | Every 3 s sends a 4-byte number like `node_a` (`01 00 00 00`, `02 00 00 00`, …) and prints in hex every byte that arrives. A reply equal to *sent + 1000* is marked `<-- reply from node_b_pi3, link works!`. | See [Reading the radio test](#reading-the-radio-test). |
+| **[4] Radio test** | Every 3 s sends a 4-byte number (`01 00 00 00`, `02 00 00 00`, …) and prints in hex every byte that arrives. A reply equal to *sent + 1000* is marked `<-- reply from test_pi3, link works!`. | See [Reading the radio test](#reading-the-radio-test). |
 
 Press `r` in the terminal to run steps [1]–[3] again (useful after fixing a wire).
 
@@ -255,13 +492,12 @@ start:
 
 - **[0] Serial port**: shows where `/dev/serial0` points (`ttyAMA0` = main UART, good;
   `ttyS0` = mini UART). It fails if a login console is on the port (`/proc/cmdline`), or if
-  another program has the port open (for example a getty, or a forgotten `node_b_pi3`).
+  another program has the port open (for example a getty, or a forgotten `transmitter_pi3`).
   Run it with `sudo` to also see programs owned by other users.
 
 In step [4] the Pi doesn't send numbers. Instead it **answers** every 4-byte number with
-*number + 1000*, exactly like `node_b_pi3`, and prints every byte it receives. So
-`test_pico` on one side and `test_pi3` on the other test the whole round trip, with a hex
-dump on both ends.
+*number + 1000*, and prints every byte it receives. So `test_pico` on one side and `test_pi3`
+on the other test the whole round trip, with a hex dump on both ends.
 
 ```bash
 cd Transmitter/build
@@ -287,7 +523,7 @@ decoding of every field.
 ### Running both together
 
 1. Flash `test_pico.uf2` and open its USB terminal.
-2. On the Pi, stop `node_b_pi3` and run `./test_pi3`.
+2. On the Pi, stop `transmitter_pi3` and run `./test_pi3`.
 3. Make sure both summaries are all OK, and that both step [2] outputs show the same
    address, air rate, channel, FEC and model byte.
 4. Watch step [4]. When the link works, the two sides show:
@@ -295,14 +531,13 @@ decoding of every field.
    Pico (`test_pico`):
    ```
    [   21.0 s] TX 4 -> 04 00 00 00
-   [   21.6 s] RX (4 bytes): EC 03 00 00  = 1004  <-- reply from node_b_pi3, link works!
+   [   21.6 s] RX (4 bytes): EC 03 00 00  = 1004  <-- reply from test_pi3, link works!
    ```
    Pi (`test_pi3`):
    ```
    [   12.3 s] RX (4 bytes): 04 00 00 00  = 4
    [   12.4 s] TX 1004 -> EC 03 00 00
    ```
-   (The Pico's message names `node_b_pi3`, but `test_pi3` answers the same way.)
 
 One side's step [3] sends `C1 C1 C1` over the air. If the other side is already in step [4],
 it receives those 3 bytes, which proves that direction of the link works. `test_pi3` marks
@@ -314,7 +549,7 @@ with `r`.
 
 | What you see | What it means |
 |--------------|---------------|
-| Pi prints `RX … = N` and the Pico prints the `+1000` reply | The link works both ways. If `node_a`/`node_b_pi3` still fail, the problem is in those programs. |
+| Pi prints `RX … = N` and the Pico prints the `+1000` reply | The link works both ways. If `lora_receiver`/`transmitter_pi3` still fail, the problem is in those programs. |
 | Pi prints `RX`, the Pico never gets a reply | Pico → Pi works, Pi → Pico doesn't. Check the Pi's TX wire (pin 8 → E32 RXD) and AUX. |
 | Pi prints nothing | Pico → Pi doesn't work. Compare both step [2] outputs (channel, air rate, address, model), check the antennas, and keep the modules more than 1 m apart. |
 | Random bytes instead of `04 00 00 00` | The UART speed is wrong. See step [0] and *Configure the serial port*. |
@@ -324,7 +559,7 @@ with `r`.
 | FAIL line | Fix |
 |-----------|-----|
 | Serial port (Pi only) | [Configure the serial port](#configure-the-serial-port-once), then reboot. |
-| AUX wire | Check the AUX wire (GP4 / pin 22) and the module's power. |
+| AUX wire | Check the AUX wire (GP8 on the Pico / pin 22 on the Pi) and the module's power. |
 | Pico ↔ E32 / Pi ↔ E32 | Swap TXD/RXD, check M0/M1, VCC and the shared GND. On the Pi, fix any step [0] failure first. |
 | Settings | The module isn't 9600 8N1, or is in fixed transmission mode. Write the factory settings back: in mode 3, send `C0 00 00 1A 17 44`. These tools don't do that. |
 | M0/M1 wires | Check the M0/M1 wires (GP2/GP3 on the Pico, pins 16/18 on the Pi). |

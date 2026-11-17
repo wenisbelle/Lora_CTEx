@@ -1,7 +1,7 @@
 // test_pi3.cpp - E32 LoRa diagnostic for the Raspberry Pi 3.
 //
 // Pi version of ../test_pico.c, with the same step numbers so the two outputs
-// can be compared side by side. Same wiring as node_b_pi3.cpp:
+// can be compared side by side. Same wiring as transmitter_pi3.cpp:
 //
 //   E32 RXD <- GPIO14 / TXD (pin 8)      E32 M0  <- GPIO23 (pin 16)
 //   E32 TXD -> GPIO15 / RXD (pin 10)     E32 M1  <- GPIO24 (pin 18)
@@ -11,15 +11,14 @@
 //     suspect in notes.md: which UART it points to, whether a login console
 //     uses it, and whether another program has it open.
 // [1] AUX: checks with a pull-down that the module really drives AUX high.
-//     (node_b_pi3 uses a pull-up, which hides a missing AUX wire.)
+//     (transmitter_pi3 uses a pull-up, which hides a missing AUX wire.)
 // [2] Mode 3 (M0=1, M1=1): reads the module settings (C1 C1 C1) and model (C3 C3 C3).
 //     Compare them with the Pico's test_pico output.
 // [3] Mode 0 (M0=0, M1=0): sends C1 C1 C1 again. Now the module must NOT answer,
 //     because in mode 0 it transmits those bytes over the air. If it still answers,
 //     M0/M1 aren't reaching it (the E32 pulls them high when they're unconnected).
 // [4] Radio test: prints in hex every byte that arrives, and answers every 4-byte
-//     number with number + 1000, like node_b_pi3. Run test_pico (or node_a) on the
-//     Pico at the same time.
+//     number with number + 1000. Run test_pico on the Pico at the same time.
 //
 // Usage: test_pi3 [--checks-only] [--port DEVICE]
 // Type r + Enter to run the checks again, Ctrl+C to quit.
@@ -111,7 +110,7 @@ static bool gpio_open() {
     if (rc < 0) {
         printf("Can't get GPIO%u/%u/%u: %s\n", PIN_M0, PIN_M1, PIN_AUX, strerror(err));
         if (err == EBUSY)
-            printf("  Another program has these pins. Stop node_b_pi3 / test_connection first.\n");
+            printf("  Another program has these pins. Stop transmitter_pi3 / test_connection first.\n");
         return false;
     }
     g_line_fd = req.fd;
@@ -248,7 +247,7 @@ static int send_command(uint8_t cmd, uint8_t* buf, int max_len) {
 }
 
 // Decodes the 6-byte answer to C1 C1 C1. Returns false if something will
-// stop node_a.c / node_b_pi3 from working.
+// stop receiver_pico / transmitter_pi3 from working.
 static bool print_settings(const uint8_t r[6]) {
     static const char* const parity_name[] = {"8N1", "8O1", "8E1", "8N1"};
     static const unsigned baud_value[] = {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200};
@@ -463,8 +462,8 @@ static bool run_checks(const char* port) {
 }
 
 static void print_radio_banner() {
-    printf("\n[4] Radio test: answering every 4-byte number with number + 1000, like node_b_pi3.\n");
-    printf("    On the Pico run test_pico (or node_a). Every byte that arrives is printed here.\n"
+    printf("\n[4] Radio test: answering every 4-byte number with number + 1000.\n");
+    printf("    On the Pico run test_pico. Every byte that arrives is printed here.\n"
            "    Type r + Enter to run the checks again, Ctrl+C to quit.\n\n");
 }
 
@@ -489,7 +488,7 @@ static void handle_rx() {
         memcpy(&value, rx, sizeof value);
         printf("  = %ld\n", (long)value);
 
-        // Answer like node_b_pi3: wait until the module is idle, then send value + 1000.
+        // Answer: wait until the module is idle, then send value + 1000.
         if (!wait_aux(AUX_TIMEOUT_MS)) {
             print_time();
             printf(" Warning: AUX low for %d ms before sending.\n", AUX_TIMEOUT_MS);

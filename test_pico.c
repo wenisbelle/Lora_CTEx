@@ -1,20 +1,20 @@
 // test_pico.c - E32 LoRa diagnostic for the Raspberry Pi Pico.
 //
-// Pico version of Transmitter/test_connection.cpp. Same wiring as node_a.c:
+// Pi version: Transmitter/test_pi3.cpp. Same E32 wiring as receiver_pico.c:
 //
 //   E32 RXD <- GP0 (UART0 TX)      E32 M0  <- GP2
 //   E32 TXD -> GP1 (UART0 RX)      E32 M1  <- GP3
-//                                  E32 AUX -> GP4
+//                                  E32 AUX -> GP8
 //
 // [1] AUX: checks with a pull-down that the module really drives AUX high.
-//     (node_a.c uses a pull-up, which hides a missing AUX wire.)
+//     (receiver_pico.c uses a pull-up, which hides a missing AUX wire.)
 // [2] Mode 3 (M0=1, M1=1): reads the module settings (C1 C1 C1) and model (C3 C3 C3).
-//     Compare them with the Pi's test_connection output.
+//     Compare them with the Pi's test_pi3 output.
 // [3] Mode 0 (M0=0, M1=0): sends C1 C1 C1 again. Now the module must NOT answer,
 //     because in mode 0 it transmits those bytes over the air. If it still answers,
 //     M0/M1 aren't reaching it (the E32 pulls them high when they're unconnected).
-// [4] Radio test: every 3 s sends a 4-byte number like node_a.c, and prints in hex
-//     every byte that arrives. Run node_b_pi3 (or hexdump) on the Pi at the same time.
+// [4] Radio test: every 3 s sends a 4-byte number, and prints in hex every byte that
+//     arrives. Run test_pi3 (answers number + 1000) or hexdump on the Pi at the same time.
 //
 // Output goes to USB serial. Press 'r' in the terminal to run the checks again.
 
@@ -90,7 +90,7 @@ static int send_command(uint8_t cmd, uint8_t *buf, int max_len) {
 }
 
 // Decodes the 6-byte answer to C1 C1 C1. Returns false if something will
-// stop node_a.c / node_b_pi3 from working.
+// stop receiver_pico / transmitter_pi3 from working.
 static bool print_settings(const uint8_t r[6]) {
     static const char *const parity_name[] = {"8N1", "8O1", "8E1", "8N1"};
     static const unsigned baud_value[] = {1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200};
@@ -126,7 +126,7 @@ static void run_checks(void) {
     printf("\n========== E32 check (Pico) ==========\n");
 
     // [1] AUX wiring. With a pull-down, AUX only reads high if the module drives it.
-    printf("\n[1] AUX on GP4\n");
+    printf("\n[1] AUX on GP%d\n", PIN_AUX);
     gpio_pull_down(PIN_AUX);
     set_mode(0, 0);
     sleep_ms(10);
@@ -134,8 +134,8 @@ static void run_checks(void) {
     if (aux_ok) {
         printf("    OK: the module drives AUX high.\n");
     } else {
-        printf("    FAIL: AUX stays low. GP4 isn't connected to AUX, the module has no\n"
-               "    power, or AUX is set to open-drain. Using a pull-up from here on.\n");
+        printf("    FAIL: AUX stays low. GP%d isn't connected to AUX, the module has no\n"
+               "    power, or AUX is set to open-drain. Using a pull-up from here on.\n", PIN_AUX);
         gpio_pull_up(PIN_AUX);
     }
 
@@ -206,8 +206,8 @@ static void run_checks(void) {
 }
 
 static void print_radio_banner(void) {
-    printf("\n[4] Radio test: sending a 4-byte number every %d s, like node_a.c.\n", TX_PERIOD_MS / 1000);
-    printf("    On the Pi run node_b_pi3, or:\n"
+    printf("\n[4] Radio test: sending a 4-byte number every %d s.\n", TX_PERIOD_MS / 1000);
+    printf("    On the Pi run test_pi3, or:\n"
            "      stty -F /dev/serial0 9600 raw -echo && hexdump -C /dev/serial0\n"
            "    Press 'r' here to run the checks again.\n\n");
 }
@@ -290,7 +290,7 @@ int main(void) {
                 int32_t value;
                 memcpy(&value, rx, sizeof value);
                 printf("  = %ld", (long)value);
-                if (value == last_sent + 1000) printf("  <-- reply from node_b_pi3, link works!");
+                if (value == last_sent + 1000) printf("  <-- reply from test_pi3, link works!");
             }
             printf("\n");
         }

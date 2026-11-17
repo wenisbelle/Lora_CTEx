@@ -1,12 +1,12 @@
 // test_pin_in_pico.c - toggles the E32 M0/M1 pins so you can check them with a multimeter.
 //
-// Wiring (same as node_a.c, except AUX is on GP10 here):
+// Wiring (same as receiver_pico.c):
 //
 //   E32 RXD <- GP0  (physical pin 1),  held high: the UART idle level
 //   E32 TXD -> GP1  (physical pin 2),  not used
 //   E32 M0  <- GP2  (physical pin 4)
 //   E32 M1  <- GP3  (physical pin 5)
-//   E32 AUX -> GP10 (physical pin 14), only read and printed
+//   E32 AUX -> GP8  (physical pin 11), only read and printed
 //
 // Every 3 s, M0 and M1 switch together between high (3.3 V) and low (0 V).
 // Measure from the M0 (or M1) pin ON THE E32 MODULE to GND:
@@ -61,10 +61,10 @@ int main(void) {
 
         sleep_ms(100);  // let the module react to the mode change before reading AUX
         uint32_t ms = to_ms_since_boot(get_absolute_time());
-        printf("[%5lu.%lu s] M0 (GP2) = M1 (GP3) = %s   AUX (GP10) = %d\n",
+        printf("[%5lu.%lu s] M0 (GP2) = M1 (GP3) = %s   AUX (GP%d) = %d\n",
                (unsigned long)(ms / 1000), (unsigned long)((ms % 1000) / 100),
                level ? "HIGH (3.3 V) -> mode 3, sleep " : "LOW  (0 V)   -> mode 0, normal",
-               gpio_get(PIN_AUX));
+               PIN_AUX, gpio_get(PIN_AUX));
 
         level = !level;
         sleep_ms(TOGGLE_PERIOD_MS - 100);
