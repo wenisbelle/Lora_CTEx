@@ -1,6 +1,7 @@
 // test_receiver_logic.c - unit test of the Pico receiver logic, compiled for the PC.
 // Built twice by tests/CMakeLists.txt: with the default settings, and with
-// SERVO_CW_IS_LONGER_PULSE=1 and SERVO_STEP_DEG=60. Exit code 0 = all passed.
+// SERVO_CW_IS_LONGER_PULSE=1, SERVO_STEP_DEG=60 and another servo calibration.
+// Exit code 0 = all passed.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,43 +115,52 @@ static void test_ignored_packets(void) {
     }
 }
 
-static void test_pulse(void) {
-    printf("servo pulse widths (%s)\n", SERVO_CW_IS_LONGER_PULSE ? "clockwise = longer pulse" : "clockwise = shorter pulse");
-    const int span = SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US;
-    CHECK(servo_pulse_us(RP_POS_CENTER) == SERVO_PULSE_MIN_US + span / 2);
+static void test_spin(void) {
+    printf("servo spin pulses and times (%s)\n", SERVO_CW_IS_LONGER_PULSE ? "clockwise = longer pulse" : "clockwise = shorter pulse");
+    const servo_cal_t cal = SERVO_CAL_DEFAULT;
+    const int sign = SERVO_CW_IS_LONGER_PULSE ? 1 : -1;  // pulse change for clockwise
 
-#if SERVO_PULSE_MIN_US == 500 && SERVO_PULSE_MAX_US == 2500 && SERVO_MIN_DEG == 0 && SERVO_MAX_DEG == 180
-    CHECK(servo_pulse_us(90) == 1500);
-#if SERVO_CW_IS_LONGER_PULSE
-    CHECK(servo_pulse_us(135) == 2000);
-    CHECK(servo_pulse_us(180) == 2500);
-    CHECK(servo_pulse_us(45) == 1000);
-    CHECK(servo_pulse_us(0) == 500);
-#else
-    CHECK(servo_pulse_us(135) == 1000);  // 45 deg clockwise = 500 us shorter
-    CHECK(servo_pulse_us(180) == 500);
-    CHECK(servo_pulse_us(45) == 2000);
-    CHECK(servo_pulse_us(0) == 2500);
-#endif
-    CHECK(servo_pulse_us(-50) == servo_pulse_us(0));    // clamped
-    CHECK(servo_pulse_us(500) == servo_pulse_us(180));
+    // Pulses: neutral stops, +-spin turns, only the sign of dir counts.
+    CHECK(servo_spin_pulse_us(&cal, 0) == SERVO_NEUTRAL_US);
+    CHECK(servo_spin_pulse_us(&cal, +1) == SERVO_NEUTRAL_US + sign * SERVO_SPIN_US);
+    CHECK(servo_spin_pulse_us(&cal, -1) == SERVO_NEUTRAL_US - sign * SERVO_SPIN_US);
+    CHECK(servo_spin_pulse_us(&cal, +SERVO_STEP_DEG) == servo_spin_pulse_us(&cal, +1));
+    CHECK(servo_spin_pulse_us(&cal, -360) == servo_spin_pulse_us(&cal, -1));
+
+#if SERVO_NEUTRAL_US == 1500 && SERVO_SPIN_US == 200 && !SERVO_CW_IS_LONGER_PULSE
+    CHECK(servo_spin_pulse_us(&cal, +1) == 1300);  // clockwise = shorter
+    CHECK(servo_spin_pulse_us(&cal, -1) == 1700);
 #endif
 
-    // One clockwise step changes the pulse by span * step / 180 (+-1 us of rounding).
-    const int a = servo_pulse_us(RP_POS_CENTER), b = servo_pulse_us(RP_POS_CENTER + SERVO_STEP_DEG);
-    const int expected = (SERVO_CW_IS_LONGER_PULSE ? -1 : 1) * span * SERVO_STEP_DEG / 180;
-    CHECK(abs((a - b) - expected) <= 1);
+    // Pulses never leave 500..2500 us, even with an extreme calibration.
+    const servo_cal_t wide = {2400, 300, 1000};
+    CHECK(servo_spin_pulse_us(&wide, sign) == 2500);
+    CHECK(servo_spin_pulse_us(&wide, -sign) == 2100);
+    const servo_cal_t low = {600, 300, 1000};
+    CHECK(servo_spin_pulse_us(&low, -sign) == 500);
 
-    for (int p = SERVO_MIN_DEG; p <= SERVO_MAX_DEG; p++) {
-        CHECK(servo_pulse_us(p) >= SERVO_PULSE_MIN_US && servo_pulse_us(p) <= SERVO_PULSE_MAX_US);
-    }
+    // Times: N degrees = N/360 of a full turn, rounded; the sign doesn't count.
+    CHECK(servo_spin_ms(&cal, 0) == 0);
+    CHECK(servo_spin_ms(&cal, 360) == SERVO_MS_PER_TURN);
+    CHECK(servo_spin_ms(&cal, -360) == SERVO_MS_PER_TURN);
+    CHECK(servo_spin_ms(&cal, 1) >= 1);
+    CHECK(abs((int)servo_spin_ms(&cal, 180) - SERVO_MS_PER_TURN / 2) <= 1);
+    CHECK(abs((int)servo_spin_ms(&cal, SERVO_STEP_DEG) - SERVO_MS_PER_TURN * SERVO_STEP_DEG / 360) <= 1);
+    CHECK(servo_spin_ms(&cal, SERVO_STEP_DEG) == servo_spin_ms(&cal, -SERVO_STEP_DEG));
+#if SERVO_MS_PER_TURN == 2000
+    CHECK(servo_spin_ms(&cal, 45) == 250);
+    CHECK(servo_spin_ms(&cal, 90) == 500);
+#endif
+    const servo_cal_t odd = {1500, 200, 1837};
+    CHECK(servo_spin_ms(&odd, 45) == 230);  // 229.6 rounded
+    CHECK(servo_spin_ms(&odd, 360) == 1837);
 }
 
 int main(void) {
     test_ping();
     test_release();
     test_ignored_packets();
-    test_pulse();
+    test_spin();
     printf("\n%d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

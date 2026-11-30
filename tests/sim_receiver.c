@@ -96,8 +96,11 @@ static void receiver_gets(const uint8_t *data, int len) {
         printf(" -> ignored (ignored=%lu)\n", (unsigned long)g_rx.packets_ignored);
         return;
     }
-    printf(" -> position %d -> %d, pulse %u us, moves=%lu, reply", before, g_rx.position_deg,
-           (unsigned)servo_pulse_us(g_rx.position_deg), (unsigned long)g_rx.moves);
+    const servo_cal_t cal = SERVO_CAL_DEFAULT;
+    const int delta = g_rx.position_deg - before;
+    printf(" -> position %d -> %d, spin %u us for %lu ms, moves=%lu, reply", before, g_rx.position_deg,
+           (unsigned)servo_spin_pulse_us(&cal, delta), (unsigned long)servo_spin_ms(&cal, delta),
+           (unsigned long)g_rx.moves);
     print_hex(reply, n);
 
     if (g_lose_next_ack && data[0] != RP_CMD_PING) {

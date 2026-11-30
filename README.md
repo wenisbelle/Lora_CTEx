@@ -1,7 +1,7 @@
 # LoRa servo release: Raspberry Pi 3 → Raspberry Pi Pico
 
 A Raspberry Pi 3 sends **release** commands over LoRa to a Raspberry Pi Pico, which turns an
-MG995 servo. Each side has an E32 LoRa module in transparent mode (mode 0) at 9600 8N1.
+MG995 360° (continuous rotation) servo. Each side has an E32 LoRa module in transparent mode (mode 0) at 9600 8N1.
 
 ```
  Raspberry Pi 3                                           Raspberry Pi Pico
@@ -27,6 +27,7 @@ Each command is a single byte. The Pico answers every command with 2 bytes.
 | `tests/` | PC | Unit tests, receiver simulator and end-to-end test. No hardware needed. |
 | `test_pico.c`, `Transmitter/test_pi3.cpp` | Pico, Pi 3 | Diagnostics: wiring, module settings, radio link. [Details](#diagnostics-test_pico-and-test_pi3) |
 | `test_2_pico.c`, `test_pin_in_pico.c` | Pico | Hold mode 3 / toggle M0-M1, for checking wires with a multimeter. |
+| `test_servo_pico.c` | Pico | The servo alone: turns clockwise, then back, forever. [Details](#testing-the-servo-test_servo_pico) |
 | `Transmitter/test_connection.cpp` | Pi 3 | Quick check: reads the Pi module's settings once. |
 
 `notes.md` has the debugging notes from the first bring-up (why the two sides might not
@@ -60,7 +61,8 @@ same time.
 | `E5` / `E6` | RELEASE LEFT / RIGHT received, but the servo was already at the end of its travel |
 
 **Position** is the servo angle in degrees, measured **clockwise**, from 0 to 180. 90 is the
-center, where the servo starts at power-up. Example: `E1 87` = "left done, servo at 135°",
+center, where the servo starts at power-up. The 360° servo can't measure its angle, so this is
+the Pico's **estimate**: the sum of the turns it made since power-up. Example: `E1 87` = "left done, servo at 135°",
 which is 45° clockwise of center.
 
 The steps are relative and stop at the ends: from the center, two lefts reach 180° and a third
@@ -117,37 +119,60 @@ AUX is on GP8, like in `test_pico`, `test_2_pico` and `test_pin_in_pico`. (The o
   spikes.
 - The Pico's 3.3 V signal drives the MG995 fine in most cases. If the servo jitters, use a
   3.3 → 5 V level shifter on the signal line.
-- This is for the standard MG995, which goes to a position (about 180° of travel). The
-  "360°" continuous-rotation version can't hold a position, so it won't work with this
-  firmware.
+- This firmware is for the **MG995 360°** (continuous rotation). That version can't go to
+  an angle: the pulse width sets its speed and direction. See [Servo settings](#servo-settings).
 
 ### Servo settings
 
-All settings are in `receiver_logic.h`.
+The MG995 360° can't go to an angle. The pulse width sets its **speed and direction**, and one
+pulse width, the **neutral**, stops it. So a release turns the servo like this:
+
+1. Spin pulse (neutral ± `SERVO_SPIN_US`) for the time a 45° turn takes at that speed.
+2. Neutral pulse for `SERVO_STOP_MS`.
+3. No pulses at all, so the servo stays still even if the neutral is slightly off.
+
+A timer interrupt ends the spin, so the timing is right even while the Pico talks to the
+radio. The Pico counts the turns to estimate the position. It can't see where the horn really
+is, so **put the horn at its center before you power the Pico**. The estimate drifts a little
+with every turn. If it gets off, power-cycle the Pico with the horn at the center.
+
+The defaults are in `receiver_logic.h`:
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
 | `SERVO_STEP_DEG` | 45 | How far one release command turns the servo |
 | `SERVO_START_DEG` | 90 | Position at power-up (center) |
-| `SERVO_MIN_DEG` / `SERVO_MAX_DEG` | 0 / 180 | The servo never turns past these |
-| `SERVO_PULSE_MIN_US` / `SERVO_PULSE_MAX_US` | 500 / 2500 | Pulse widths for 0° and 180° (50 Hz PWM) |
-| `SERVO_CW_IS_LONGER_PULSE` | 0 | Which pulse direction is clockwise |
+| `SERVO_MIN_DEG` / `SERVO_MAX_DEG` | 0 / 180 | The servo never turns past these (estimated) |
+| `SERVO_NEUTRAL_US` | 1500 | Pulse at which the servo stands still |
+| `SERVO_SPIN_US` | 200 | Spin pulse = neutral ± this. Bigger = faster |
+| `SERVO_MS_PER_TURN` | 2000 | Time one full turn takes at that speed (45° = 1/8 of it) |
+| `SERVO_STOP_MS` | 200 | Neutral pulse after a turn, before the pulses stop |
+| `SERVO_CW_IS_LONGER_PULSE` | 0 | 0: a pulse shorter than neutral turns clockwise. 1: longer |
 
-**Check the direction once.** Look at the servo horn from the front and press `L`. The horn
-must turn **clockwise**. The default assumes that a longer pulse turns counter-clockwise,
-which is common, but it varies between servos. If yours turns the other way, uncomment this
-line in `CMakeLists.txt` and rebuild:
+The neutral, speed and turn time differ from one servo to another. Set them in this line near
+the top of `CMakeLists.txt`, and check them with `test_servo_pico` (below). Both
+`lora_receiver` and `test_servo_pico` use it:
 
 ```cmake
-# target_compile_definitions(lora_receiver PRIVATE SERVO_CW_IS_LONGER_PULSE=1)
+set(SERVO_SETTINGS SERVO_NEUTRAL_US=1500 SERVO_SPIN_US=200 SERVO_MS_PER_TURN=2000 SERVO_CW_IS_LONGER_PULSE=0)
 ```
 
-MG995 servos vary between units:
+### Testing the servo: `test_servo_pico`
 
-- If 45° commands turn clearly less or more than 45°, adjust `SERVO_PULSE_MIN_US` and
-  `SERVO_PULSE_MAX_US`.
-- If the servo buzzes when it reaches 0° or 180°, it is pushing against its end stop.
-  Narrow the pulse range or the travel limits.
+`test_servo_pico.uf2` drives the servo alone, with no E32. Wire the servo as above. It turns
+`TURN_DEG` (45°) clockwise, waits 1.5 s, turns back counter-clockwise, and repeats. The USB
+serial shows each move and the LED is on while the servo spins. To change how far it turns,
+edit `TURN_DEG` at the top of `test_servo_pico.c` and rebuild.
+
+To check the settings, edit `SERVO_SETTINGS` in `CMakeLists.txt`, rebuild and watch:
+
+- **Turn time.** Set `TURN_DEG` to 360 and mark the horn. Each turn must end on the mark.
+  If both go past it, lower `SERVO_MS_PER_TURN`. If both stop short, raise it.
+- **Neutral.** If one direction goes past the mark and the other stops short, the neutral is
+  a little off. Move `SERVO_NEUTRAL_US` 5–10 µs toward the pulse of the slower direction
+  (the USB log shows both pulses).
+- **Direction.** The first move must be clockwise, looking at the horn from the front. If it
+  isn't, change `SERVO_CW_IS_LONGER_PULSE`.
 
 ### Build
 
@@ -192,7 +217,8 @@ You should now have `lora_receiver.uf2` inside `build/`, plus the diagnostics `t
 
 At power-up:
 
-1. The servo goes to the center (90°) right away.
+1. The servo gets no pulses, so it doesn't move. The Pico assumes the horn is at the
+   center (90°).
 2. The Pico checks its E32: it switches to mode 3 for a moment and reads the settings. This
    proves the Pico ↔ E32 wiring.
 3. It goes back to mode 0 and listens.
@@ -225,13 +251,14 @@ the status again. Press **`v`** to also log every heartbeat.
 ```
 ---------- Receiver status ----------
   E32 (checked at boot): OK, addr 0x0000, ch 0x17, air 2.4k, UART 9600 8N1, FEC on, transparent
-  Servo     : GP15, 90 deg (center, pulse 1500 us)
-  Step      : 45 deg, travel 0..180 deg
+  Servo     : GP15, 360 deg, at 90 deg (center) - estimated, counted from power-up
+  Step      : 45 deg (spin 250 ms), travel 0..180 deg
+  Calibrated: neutral 1500 us, spin +-200 us, 2000 ms per turn, CW = shorter pulse
   Heartbeats: 152 received, last command 0.8 s ago
   Moves     : 0   Ignored packets: 0
   Keys: s = status, v = log heartbeats (off)
 -------------------------------------
-[   41.3 s] RX D1 RELEASE LEFT -> moved 90 -> 135 deg (45 deg CW of center, pulse 1000 us), reply E1 87
+[   41.3 s] RX D1 RELEASE LEFT -> moved 90 -> 135 deg (45 deg CW of center), spin 250 ms, reply E1 87
 ```
 
 ---
@@ -415,7 +442,7 @@ ctest --test-dir build-tests --output-on-failure
 
 | Test | What it covers |
 |------|----------------|
-| `receiver_logic`, `receiver_logic_alt` | The Pico's `receiver_logic.c`, built for the PC with the default settings and again with `SERVO_CW_IS_LONGER_PULSE=1` and a 60° step. Covers each command, the travel limits, LIMIT answers, pulse widths, and that every byte or packet other than a valid command is ignored. |
+| `receiver_logic`, `receiver_logic_alt` | The Pico's `receiver_logic.c`, built for the PC with the default settings and again with `SERVO_CW_IS_LONGER_PULSE=1`, a 60° step and another servo calibration. Covers each command, the travel limits, LIMIT answers, spin pulses and times, and that every byte or packet other than a valid command is ignored. |
 | `link_master` | The transmitter's logic: heartbeat timing, matching answers to requests, timeouts, OK → UNSTABLE → LOST → OK, refusing a second command, never repeating a command, late answers, junk on the line. Also checks the protocol rules (no ASCII, ≥ 4 bits apart). |
 | `end_to_end` | `transmitter_pi3` (the real program, `--no-gpio`) talking to `sim_receiver` through a pseudo-terminal. See below. |
 
@@ -445,12 +472,14 @@ diagnostics below and the bring-up order that follows.
 
 ### Bring-up order on the hardware
 
-1. Run `test_pico` on the Pico and `test_pi3` on the Pi at the same time. Both summaries
+1. Check the servo settings with `test_servo_pico` (see
+   [Testing the servo](#testing-the-servo-test_servo_pico)).
+2. Run `test_pico` on the Pico and `test_pi3` on the Pi at the same time. Both summaries
    must be all OK, and step [4] must show the `+1000` replies.
-2. Flash `lora_receiver.uf2`. Open the USB log and press `s`: the E32 line must say OK.
-3. Run `./transmitter_pi3` on the Pi. You should see `LINK OK` within a few seconds, and the
+3. Put the servo horn at its center, then flash `lora_receiver.uf2`. Open the USB log and press `s`: the E32 line must say OK.
+4. Run `./transmitter_pi3` on the Pi. You should see `LINK OK` within a few seconds, and the
    Pico's LED should flash every 2 s.
-4. With the servo horn free to move, press `L`. Check that it turns clockwise; if not, see
+5. With the servo horn free to move, press `L`. Check that it turns clockwise; if not, see
    [Servo settings](#servo-settings). Then press `R` to bring it back to the center.
 
 ---

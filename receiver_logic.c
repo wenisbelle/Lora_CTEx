@@ -11,6 +11,15 @@
 #if SERVO_STEP_DEG <= 0
 #error "SERVO_STEP_DEG must be positive"
 #endif
+#if SERVO_SPIN_US <= 0 || SERVO_MS_PER_TURN <= 0
+#error "SERVO_SPIN_US and SERVO_MS_PER_TURN must be positive"
+#endif
+#if SERVO_NEUTRAL_US - SERVO_SPIN_US < SERVO_PULSE_LIMIT_MIN_US || SERVO_NEUTRAL_US + SERVO_SPIN_US > SERVO_PULSE_LIMIT_MAX_US
+#error "SERVO_NEUTRAL_US +- SERVO_SPIN_US must stay inside 500..2500 us"
+#endif
+#if SERVO_STOP_MS < 20
+#error "SERVO_STOP_MS must be at least 20 (one neutral pulse)"
+#endif
 
 static int clamp_position(int deg) {
     if (deg < SERVO_MIN_DEG) return SERVO_MIN_DEG;
@@ -58,10 +67,18 @@ int receiver_handle_packet(receiver_t *r, const uint8_t *data, int len, uint8_t 
     return RP_REPLY_LEN;
 }
 
-uint16_t servo_pulse_us(int position_deg) {
-    const int pos = clamp_position(position_deg);
-    // Angle on the servo's own scale, where a longer pulse means a bigger angle.
-    const int servo_deg = SERVO_CW_IS_LONGER_PULSE ? pos : RP_POS_MAX - pos;
-    const int span = SERVO_PULSE_MAX_US - SERVO_PULSE_MIN_US;
-    return (uint16_t)(SERVO_PULSE_MIN_US + (span * servo_deg + RP_POS_MAX / 2) / RP_POS_MAX);
+uint16_t servo_spin_pulse_us(const servo_cal_t *cal, int dir) {
+    int longer = dir > 0 ? 1 : dir < 0 ? -1 : 0;  // +1 = clockwise
+    if (!SERVO_CW_IS_LONGER_PULSE) longer = -longer;  // now +1 = longer pulse
+    int us = cal->neutral_us + longer * cal->spin_us;
+    if (us < SERVO_PULSE_LIMIT_MIN_US) us = SERVO_PULSE_LIMIT_MIN_US;
+    if (us > SERVO_PULSE_LIMIT_MAX_US) us = SERVO_PULSE_LIMIT_MAX_US;
+    return (uint16_t)us;
+}
+
+uint32_t servo_spin_ms(const servo_cal_t *cal, int delta_deg) {
+    if (delta_deg == 0 || cal->ms_per_turn <= 0) return 0;
+    const uint32_t deg = (uint32_t)(delta_deg < 0 ? -delta_deg : delta_deg);
+    const uint32_t ms = (deg * (uint32_t)cal->ms_per_turn + 180u) / 360u;  // rounded
+    return ms ? ms : 1;
 }

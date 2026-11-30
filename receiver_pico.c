@@ -1,4 +1,4 @@
-// receiver_pico.c - LoRa release receiver: Raspberry Pi Pico + E32 + MG995 servo.
+// receiver_pico.c - LoRa release receiver: Raspberry Pi Pico + E32 + MG995 360 servo.
 //
 // Listens for 1-byte commands from the Pi 3 (Transmitter/transmitter_pi3) and turns
 // the servo:
@@ -6,6 +6,10 @@
 //   RELEASE_RIGHT -> 45 deg counter-clockwise
 //   PING          -> nothing, just answers (the Pi's heartbeat)
 // Every command is answered with [reply code, servo position], see release_protocol.h.
+//
+// The MG995 360 (continuous rotation) can't go to an angle, so a turn is "spin for a
+// calculated time, then stop" and the position is an estimate, counted from the power-up
+// position (center). Check the servo settings with test_servo_pico first.
 //
 // Wiring:
 //   E32 RXD <- GP0 (UART0 TX)      E32 M0  <- GP2
@@ -73,22 +77,65 @@ static void led_set(bool on) {
 #endif
 }
 
-// ------------------------------------------------------------------ servo (PWM)
+// ------------------------------------------------------------------ servo (PWM, 360 deg)
+//
+// A turn: the spin pulse, then, from a timer interrupt (on time even while the main loop
+// waits for the radio), the neutral pulse for SERVO_STOP_MS, then no pulses at all.
+// With no pulses the servo stays still even if SERVO_NEUTRAL_US is slightly off.
 
-static void servo_write(int position_deg) {
-    pwm_set_gpio_level(PIN_SERVO, servo_pulse_us(position_deg));
+static const servo_cal_t g_cal = SERVO_CAL_DEFAULT;
+static volatile uint32_t g_turn_id  = 0;      // the turn the pending timer belongs to
+static volatile bool     g_spinning = false;
+
+// 50 Hz PWM with 1 us per counter tick, so the level is the pulse width in us. 0 = no pulses.
+static void servo_pulse(uint16_t us) {
+    pwm_set_gpio_level(PIN_SERVO, us);
 }
 
-// 50 Hz PWM with 1 us per counter tick, so the level is the pulse width in us.
-static void servo_init(int position_deg) {
+static void servo_init(void) {
     const uint slice = pwm_gpio_to_slice_num(PIN_SERVO);
     pwm_config cfg = pwm_get_default_config();
     pwm_config_set_clkdiv(&cfg, (float)clock_get_hz(clk_sys) / 1000000.0f);
     pwm_config_set_wrap(&cfg, SERVO_PERIOD_US - 1);
     pwm_init(slice, &cfg, false);
-    servo_write(position_deg);  // set the pulse before starting, so the first one is right
+    servo_pulse(0);  // no pulses: the servo stays where it is
     gpio_set_function(PIN_SERVO, GPIO_FUNC_PWM);
     pwm_set_enabled(slice, true);
+}
+
+// Timer: first call stops the spin (neutral pulse), second call stops the pulses.
+static int64_t servo_timer(alarm_id_t id, void *turn) {
+    (void)id;
+    if ((uint32_t)(uintptr_t)turn != g_turn_id) return 0;  // a newer turn took over
+    if (g_spinning) {
+        servo_pulse(servo_spin_pulse_us(&g_cal, 0));
+        g_spinning = false;
+        return (int64_t)SERVO_STOP_MS * 1000;  // call again in SERVO_STOP_MS
+    }
+    servo_pulse(0);
+    return 0;
+}
+
+// Starts turning the servo by delta_deg and returns at once; the timer stops it.
+// Returns the spin time in ms.
+static uint32_t servo_turn(int delta_deg) {
+    while (g_spinning) tight_loop_contents();  // let the previous turn finish first
+
+    const uint32_t ms   = servo_spin_ms(&g_cal, delta_deg);
+    const uint32_t turn = g_turn_id + 1;
+    g_turn_id  = turn;  // from here on, an older timer does nothing
+    g_spinning = true;
+    servo_pulse(servo_spin_pulse_us(&g_cal, delta_deg));
+
+    if (add_alarm_in_ms(ms, servo_timer, (void *)(uintptr_t)turn, true) < 0) {
+        // No free timer (shouldn't happen): do the same here, blocking.
+        sleep_ms(ms);
+        servo_pulse(servo_spin_pulse_us(&g_cal, 0));
+        g_spinning = false;
+        sleep_ms(SERVO_STOP_MS);
+        servo_pulse(0);
+    }
+    return ms;
 }
 
 // ------------------------------------------------------------------ E32
@@ -170,7 +217,7 @@ static void print_position(int deg) {
     if (off == 0)     printf("center");
     else if (off > 0) printf("%d deg CW of center", off);
     else              printf("%d deg CCW of center", -off);
-    printf(", pulse %u us)", (unsigned)servo_pulse_us(deg));
+    printf(")");
 }
 
 static void print_status(void) {
@@ -184,9 +231,14 @@ static void print_status(void) {
     } else {
         printf("  E32 (checked at boot): NO ANSWER in mode 3 - check wiring (run test_pico)\n");
     }
-    printf("  Servo     : GP%d, ", PIN_SERVO);
+    printf("  Servo     : GP%d, 360 deg, at ", PIN_SERVO);
     print_position(g_rx.position_deg);
-    printf("\n  Step      : %d deg, travel %d..%d deg\n", SERVO_STEP_DEG, SERVO_MIN_DEG, SERVO_MAX_DEG);
+    printf(" - estimated, counted from power-up\n");
+    printf("  Step      : %d deg (spin %lu ms), travel %d..%d deg\n", SERVO_STEP_DEG,
+           (unsigned long)servo_spin_ms(&g_cal, SERVO_STEP_DEG), SERVO_MIN_DEG, SERVO_MAX_DEG);
+    printf("  Calibrated: neutral %d us, spin +-%d us, %d ms per turn, CW = %s pulse\n",
+           g_cal.neutral_us, g_cal.spin_us, g_cal.ms_per_turn,
+           SERVO_CW_IS_LONGER_PULSE ? "longer" : "shorter");
     printf("  Heartbeats: %lu received", (unsigned long)g_pings);
     if (g_last_rx_ms) printf(", last command %.1f s ago", (now_ms() - g_last_rx_ms) / 1000.0);
     printf("\n  Moves     : %lu   Ignored packets: %lu\n",
@@ -219,7 +271,8 @@ static void handle_packet(const uint8_t *pkt, int n) {
     }
 
     // Move first, then answer: the servo turns while the reply goes out.
-    if (g_rx.position_deg != before) servo_write(g_rx.position_deg);
+    uint32_t spin_ms = 0;
+    if (g_rx.position_deg != before) spin_ms = servo_turn(g_rx.position_deg - before);
     g_last_rx_ms = now_ms();
     led_set(true);
 
@@ -243,6 +296,7 @@ static void handle_packet(const uint8_t *pkt, int n) {
             printf("moved %d -> ", before);
         }
         print_position(g_rx.position_deg);
+        if (spin_ms) printf(", spin %lu ms", (unsigned long)spin_ms);
         printf(", reply");
         print_hex(reply, len);
         printf("\n");
@@ -250,8 +304,8 @@ static void handle_packet(const uint8_t *pkt, int n) {
 }
 
 int main(void) {
-    // Servo first, so it holds the start position from the moment the board powers up.
-    servo_init(SERVO_START_DEG);
+    // Servo first: no pulses, so it doesn't move at power-up.
+    servo_init();
     receiver_init(&g_rx);
 
 #ifdef PICO_DEFAULT_LED_PIN

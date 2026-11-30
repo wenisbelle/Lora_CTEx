@@ -22,10 +22,11 @@ target_include_directories(test_receiver_logic PRIVATE ${ROOT} ${ROOT}/common)
 target_compile_options(test_receiver_logic PRIVATE -Wall -Wextra -Werror)
 add_test(NAME receiver_logic COMMAND test_receiver_logic)
 
-# Same tests with other settings: clockwise = longer pulse, 60 deg step
+# Same tests with other settings: clockwise = longer pulse, 60 deg step, another calibration
 add_executable(test_receiver_logic_alt test_receiver_logic.c ${ROOT}/receiver_logic.c)
 target_include_directories(test_receiver_logic_alt PRIVATE ${ROOT} ${ROOT}/common)
-target_compile_definitions(test_receiver_logic_alt PRIVATE SERVO_CW_IS_LONGER_PULSE=1 SERVO_STEP_DEG=60)
+target_compile_definitions(test_receiver_logic_alt PRIVATE SERVO_CW_IS_LONGER_PULSE=1 SERVO_STEP_DEG=60
+                           SERVO_NEUTRAL_US=1460 SERVO_SPIN_US=250 SERVO_MS_PER_TURN=1840)
 target_compile_options(test_receiver_logic_alt PRIVATE -Wall -Wextra -Werror)
 add_test(NAME receiver_logic_alt COMMAND test_receiver_logic_alt)
 
